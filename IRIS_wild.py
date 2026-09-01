@@ -187,7 +187,7 @@ st.markdown("""
 The aim of IRIS is to help students explore religious diversity through interactive conversations with AI-generated personas.
 Each persona represents a unique individual with their own knowledge level, practices, and attitudes. Specify details of the persona to the left, and click generate. Then start your conversation.
             
-This is a prototype for research purposes. Please share your conversation with the researchers by using the designated "E-mail Conversation" button. You are anynymous when using IRIS
+This is a prototype for research purposes. Please share your conversation with the researchers by using the designated "Share Conversation with Researcher" button. You are anynymous when using IRIS
 """)
 
 # Initialize session state
@@ -457,7 +457,7 @@ with col2:
         )
         with col_email:
             if st.session_state.messages:
-                if st.button("📧 Email Conversation"):
+                if st.button("📧 Share Conversation with Researcher"):
                     conversation_text = format_conversation_for_download()
                     success, message = send_conversation_email(conversation_text)
                     if success:
