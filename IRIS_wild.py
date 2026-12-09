@@ -11,7 +11,6 @@ import random
 # Available Claude models with display names and API IDs
 AVAILABLE_MODELS = {
     "Claude Sonnet 4.6": "claude-sonnet-4-6",
-    "Claude Sonnet 4.5": "claude-sonnet-4-5-20250929",
     "Claude Haiku 4.5": "claude-haiku-4-5-20251001"
 }
 
