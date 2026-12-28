@@ -7,18 +7,68 @@ import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import random
+import time
 
-# Available Claude models with display names and API IDs
-AVAILABLE_MODELS = {
-    "Claude Sonnet 4.6": "claude-sonnet-4-6",
-    "Claude Haiku 4.5": "claude-haiku-4-5-20251001"
+# Model succession lists, oldest first. For each family the app uses the FIRST
+# model that the API still offers, so data is collected on a model until it is
+# retired; then the app moves on to the next one automatically.
+MODEL_SUCCESSION = {
+    "sonnet": [
+        ("Claude Sonnet 4.6", "claude-sonnet-4-6"),
+        ("Claude Sonnet 5", "claude-sonnet-5"),
+        ("Claude Sonnet 5.5", "claude-sonnet-5-5"),
+    ],
+    "haiku": [
+        ("Claude Haiku 4.5", "claude-haiku-4-5-20251001"),
+        ("Claude Haiku 5.5", "claude-haiku-5-5"),
+    ],
 }
 
-def get_random_model():
+# Newer models think before answering by default. Turn that off so they behave
+# like the older models (short, direct persona replies within max_tokens).
+THINKING_OFF = {
+    "claude-sonnet-5": {"type": "disabled"},
+    "claude-sonnet-5-5": {"type": "between_tools"},
+    "claude-haiku-5-5": {"type": "disabled"},
+}
+
+# Used if the Models API can't be reached
+FALLBACK_MODELS = [MODEL_SUCCESSION["sonnet"][0], MODEL_SUCCESSION["haiku"][0]]
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_active_models(api_key):
+    """Return [(display_name, api_id)]: one Sonnet and one Haiku, the oldest still available."""
+    try:
+        client = anthropic.Anthropic(api_key=api_key)
+        available = list(client.models.list())
+    except Exception:
+        return FALLBACK_MODELS
+    available_ids = {m.id for m in available}
+    active = []
+    for family, succession in MODEL_SUCCESSION.items():
+        choice = next(((name, mid) for name, mid in succession if mid in available_ids), None)
+        if choice is None:
+            # Every listed model is retired: take the oldest one the API offers in this family
+            candidates = sorted((m for m in available if family in m.id), key=lambda m: m.created_at)
+            if candidates:
+                choice = (candidates[0].display_name, candidates[0].id)
+        if choice:
+            active.append(choice)
+    return active or FALLBACK_MODELS
+
+def get_random_model(api_key):
     """Select a random model and return both display name and API ID"""
-    display_name = random.choice(list(AVAILABLE_MODELS.keys()))
-    api_id = AVAILABLE_MODELS[display_name]
-    return display_name, api_id
+    return random.choice(get_active_models(api_key))
+
+def extra_params(model):
+    """Request parameters needed for some models (thinking off)."""
+    return {"thinking": THINKING_OFF[model]} if model in THINKING_OFF else {}
+
+def response_text(response):
+    """Join the text blocks of a response (skips thinking blocks on newer models)."""
+    if response.stop_reason == "refusal":
+        raise Exception("The model declined to respond to this message.")
+    return "".join(b.text for b in response.content if b.type == "text")
 
 def extract_name_from_description(description):
     """Extract name from persona description"""
@@ -125,15 +175,32 @@ def send_conversation_email(conversation_text):
         # Add conversation as body
         message.attach(MIMEText(conversation_text, "plain"))
         
-        # Send via Gmail SMTP
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-            server.login(sender_email, sender_password)
-            server.send_message(message)
-        
-        return True, "Email sent successfully!"
-    
+        # Send via Gmail SMTP. Gmail sometimes drops connections ("Connection
+        # unexpectedly closed"), so retry, alternating SSL (465) and STARTTLS (587).
+        last_error = None
+        for attempt in range(4):
+            try:
+                if attempt % 2 == 0:
+                    server = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30)
+                else:
+                    server = smtplib.SMTP("smtp.gmail.com", 587, timeout=30)
+                    server.starttls()
+                with server:
+                    server.login(sender_email, sender_password)
+                    server.send_message(message)
+                return True, "Email sent successfully!"
+            except smtplib.SMTPAuthenticationError:
+                raise  # wrong/revoked app password: retrying won't help
+            except (smtplib.SMTPException, OSError) as e:
+                last_error = e
+                time.sleep(2 * (attempt + 1))
+        raise last_error
+
     except Exception as e:
-        return False, f"Failed to send email: {str(e)}"
+        print(f"Email error: {e!r}")  # visible in the Streamlit Cloud logs
+        return False, ("Sorry, the conversation could not be sent right now. "
+                       "Please try again in a minute, or use 'Download Conversation' "
+                       f"and email the file to the researcher. (Details: {e})")
 
 def generate_persona_description(api_key, desc_prompt, model):
     """Generate persona description using specified Claude model"""
@@ -142,9 +209,10 @@ def generate_persona_description(api_key, desc_prompt, model):
         response = client.messages.create(
             model=model,
             max_tokens=200,
-            messages=[{"role": "user", "content": desc_prompt}]
+            messages=[{"role": "user", "content": desc_prompt}],
+            **extra_params(model)
         )
-        return response.content[0].text
+        return response_text(response)
     except Exception as e:
         raise Exception(f"Description generation error: {str(e)}")
 
@@ -166,9 +234,10 @@ def generate_response(api_key, persona, messages, user_input, model):
             model=model,
             max_tokens=500,
             system=persona,
-            messages=claude_messages
+            messages=claude_messages,
+            **extra_params(model)
         )
-        return response.content[0].text
+        return response_text(response)
     
     except Exception as e:
         raise Exception(f"Response generation error: {str(e)}")
@@ -275,7 +344,7 @@ with col1:
         if submit_button:
             if religious_tradition and denomination and geographic_context and demographics:
                 # Randomly select a model for this persona
-                display_name, api_id = get_random_model()
+                display_name, api_id = get_random_model(api_key)
                 st.session_state.selected_model_display = display_name
                 st.session_state.selected_model_api = api_id
                 
